@@ -1,6 +1,7 @@
 Smoke repro (2 datasets, 1 fold, 20 s ceiling, three systems; under 15 minutes, no network needed):
 
-    git clone <this repo> && cd tab
+    git clone https://github.com/zacharias1219/Tab
+    cd Tab
     uv sync --extra dev
     uv run python -m bench.cli repro
 
