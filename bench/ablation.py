@@ -6,22 +6,14 @@ from pathlib import Path
 from typing import Any
 
 from bench import assemble as asm
-from bench import datasets, runner
+from bench import grid
 from evalkit.headline import compare_systems
 
 
-def run(
-    dsets: list[str], folds: list[int], budget: float, cpus: int, runs_root: Path, seed: int = 0
-) -> dict[str, Any]:
-    for d in dsets:
-        ds = datasets.load(d)
-        for f in folds:
-            sp = datasets.write_split(ds, f)
-            for s in ("tab", "tab_nostack"):
-                runner.run_one(s, ds.name, ds.task_id, f, seed, budget, cpus, sp, runs_root)
-    return summarize(
-        asm.collect(runs_root, ["tab", "tab_nostack"], dsets, folds, seed, allow_missing=False)
-    )
+def run(dsets: list[str], folds: list[int], spec: grid.GridSpec, runs_root: Path) -> dict[str, Any]:
+    systems = ["tab", "tab_nostack"]
+    grid.run_grid(systems, dsets, folds, spec, runs_root)
+    return summarize(asm.collect(runs_root, systems, dsets, folds, spec.seed, allow_missing=False))
 
 
 def summarize(runs: list[dict[str, Any]]) -> dict[str, Any]:

@@ -17,12 +17,13 @@ from evalkit.score import score_predictions
 
 def verify(
     results_path: Path,
-    runs_root: Path = paths.RUNS,
+    runs_root: Path | None = None,
     splits_root: Path = paths.SPLITS,
     labels_root: Path = paths.LABELS,
 ) -> list[str]:
     doc = json.loads(Path(results_path).read_text(encoding="utf-8"))
     validate(doc, "results")
+    runs_root = runs_root or paths.runs_for(doc["config"]["mode"])
     problems: list[str] = []
     for r in doc["runs"]:
         if r["status"] != "ok":

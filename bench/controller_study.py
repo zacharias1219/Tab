@@ -2,44 +2,24 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 from bench import assemble as asm
-from bench import datasets, paths, runner
+from bench import grid, params
 from evalkit.stats import bootstrap_mean_ci
 
 BUDGET = 300.0
 MIN_SAVED = 0.15
 
 
-def run(
-    dsets: list[str],
-    folds: list[int],
-    cpus: int,
-    runs_root: Path,
-    seed: int = 0,
-    budget: float = BUDGET,
-) -> dict[str, Any]:
-    root = Path(runs_root).parent / f"{Path(runs_root).name}_controller_{int(budget)}s"
-    for d in dsets:
-        ds = datasets.load(d)
-        for f in folds:
-            sp = datasets.write_split(ds, f)
-            for s in ("tab_fixed", "tab"):
-                runner.run_one(s, ds.name, ds.task_id, f, seed, budget, cpus, sp, root)
-    runs = asm.collect(root, ["tab_fixed", "tab"], dsets, folds, seed, allow_missing=False)
-    return summarize(runs, margin=load_margin())
-
-
-def load_margin() -> float | None:
-    p = paths.ROOT / "prereg" / "tuned_params.json"
-    if p.exists():
-        return float(json.loads(p.read_text(encoding="utf-8"))["non_inferiority_margin"])
-    return None
+def run(dsets: list[str], folds: list[int], spec: grid.GridSpec, runs_root: Path) -> dict[str, Any]:
+    systems = ["tab_fixed", "tab"]
+    grid.run_grid(systems, dsets, folds, spec, runs_root)
+    runs = asm.collect(runs_root, systems, dsets, folds, spec.seed, allow_missing=False)
+    return summarize(runs, margin=params.load().margin)
 
 
 def summarize(runs: list[dict[str, Any]], margin: float | None) -> dict[str, Any]:
@@ -55,8 +35,8 @@ def summarize(runs: list[dict[str, Any]], margin: float | None) -> dict[str, Any
             continue
         t_fx = np.mean([r["actual_wall_s"] for r in fx])
         t_ct = np.mean([r["actual_wall_s"] for r in ct])
-        s_fx = np.mean([asm._skill(r) for r in fx])
-        s_ct = np.mean([asm._skill(r) for r in ct])
+        s_fx = np.mean([asm.run_skill(r) for r in fx])
+        s_ct = np.mean([asm.run_skill(r) for r in ct])
         saved.append(1 - t_ct / t_fx)
         dscore.append(s_ct - s_fx)
         rows.append(

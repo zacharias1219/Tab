@@ -3,18 +3,24 @@ time ordering holds, and on a synthetic drift set with a known onset."""
 
 from __future__ import annotations
 
+import argparse
+import json
+from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
-from bench import datasets
-from evalkit.score import score_predictions
-from evalkit.stats import bootstrap_mean_ci
-from tab import Tab
+from bench import assemble as asm
+from bench import datasets, grid
+from bench.datasets import TIME_COL
+from evalkit.stats import bootstrap_diff_ci
 from tab.nested import outer_splits
 from tab.time_split import forward_chaining_splits
 
+ONSET = 0.6
+SYNTHETIC_BUDGET = 20.0
 N_SPLITS = 5
 
 
@@ -37,53 +43,34 @@ def check_ordering(X: pd.DataFrame, col: str) -> dict[str, Any]:
     }
 
 
-def _skill(model_fn, X, y, splits, classes) -> list[float]:
-    out = []
-    for tr, te in splits:
-        m = model_fn().fit(X.iloc[tr], y.iloc[tr])
-        s = score_predictions(
-            m.predict_proba(X.iloc[te]),
-            [str(c) for c in m.classes_],
-            y.iloc[te].astype(str).to_numpy(),
-            y.iloc[tr].astype(str).to_numpy(),
-            classes,
-        )
-        out.append(s["skill"])
-    return out
-
-
 def compare(
-    X: pd.DataFrame, y: pd.Series, time_col: str, budget: float, cpus: int, seed: int = 0
+    name: str, X: pd.DataFrame, y: pd.Series, spec: grid.GridSpec, runs_root: Path
 ) -> dict[str, Any]:
+    """Tab on random folds against Tab on forward-chaining folds, both through the runner. In the
+    forward arm Tab is also told the time column, so its inner folds are forward-chaining as well."""
     y = y.astype(str)
-    classes = sorted(y.unique())
-    order = np.argsort(pd.to_numeric(X[time_col]).to_numpy(), kind="mergesort")
+    order = np.argsort(pd.to_numeric(X[TIME_COL]).to_numpy(), kind="mergesort")
     X, y = X.iloc[order].reset_index(drop=True), y.iloc[order].reset_index(drop=True)
-    rand = outer_splits(y, N_SPLITS, seed)
-    fwd = forward_chaining_splits(X[time_col].to_numpy(), n_splits=N_SPLITS)
-
-    def mk():
-        return Tab(ceiling_s=budget, seed=seed, n_jobs=cpus)
-
-    def mk_time():
-        return Tab(ceiling_s=budget, seed=seed, n_jobs=cpus, time_col=time_col)
-
-    s_rand = _skill(mk, X, y, rand, classes)
-    s_fwd = _skill(mk_time, X, y, fwd, classes)
-    m, lo, hi = bootstrap_mean_ci(np.array(s_rand) - np.mean(s_fwd))
-    return {
-        "skill_random": s_rand,
-        "skill_forward": s_fwd,
-        "optimism_gap": {
-            "estimate": float(np.mean(s_rand) - np.mean(s_fwd)),
-            "ci_low": lo,
-            "ci_high": hi,
-        },
+    folds = list(range(N_SPLITS))
+    arms = {
+        "skill_random": ("tab", f"{name}-random", outer_splits(y, N_SPLITS, spec.seed)),
+        "skill_forward": (
+            "tab_time",
+            f"{name}-forward",
+            forward_chaining_splits(X[TIME_COL], n_splits=N_SPLITS),
+        ),
     }
+    out: dict[str, Any] = {}
+    for key, (system, ds_name, splits) in arms.items():
+        ds = datasets.Dataset(ds_name, None, X, y, sorted(y.unique()), splits, "time_study")
+        recs = grid.run_grid([system], [ds], folds, spec, runs_root)
+        out[key] = [asm.run_skill(r) for r in recs]
+    m, lo, hi = bootstrap_diff_ci(np.array(out["skill_random"]), np.array(out["skill_forward"]))
+    return {**out, "optimism_gap": {"estimate": m, "ci_low": lo, "ci_high": hi}}
 
 
 def synthetic_drift(
-    n: int = 3000, onset: float = 0.6, seed: int = 0
+    n: int = 3000, onset: float = ONSET, seed: int = 0
 ) -> tuple[pd.DataFrame, pd.Series]:
     """Label rule flips sign on x2 after `onset` (fraction of time): random folds see both regimes,
     forward chaining must predict the new regime from the old one."""
@@ -96,24 +83,23 @@ def synthetic_drift(
     return pd.DataFrame({"t": t, "x1": x1, "x2": x2}), pd.Series(y)
 
 
-def run(cpus: int = 1, budget: float = 60.0, include_electricity: bool = True) -> dict[str, Any]:
+def run(
+    spec: grid.GridSpec, runs_root: Path, include_electricity: bool = True, n: int = 3000
+) -> dict[str, Any]:
     out: dict[str, Any] = {}
-    Xs, ys = synthetic_drift()
-    syn = compare(Xs, ys, "t", min(budget, 20.0), cpus)
-    syn["onset"] = 0.6
-    out["synthetic_drift"] = syn
+    Xs, ys = synthetic_drift(n)
+    drift = replace(spec, budget_s=min(spec.budget_s, SYNTHETIC_BUDGET))
+    out["synthetic_drift"] = {
+        "onset": ONSET,
+        **compare("drift", Xs.rename(columns={"t": TIME_COL}), ys, drift, runs_root),
+    }
     if include_electricity:
-        try:
-            ds = datasets.load("electricity")
-            chk = check_ordering(ds.X, "date")
-            out["electricity_ordering"] = chk
-            if chk["usable"]:
-                out["electricity"] = compare(ds.X, ds.y, "date", budget, cpus)
-        except Exception as e:  # network or data problem: reported, not hidden
-            out["electricity_ordering"] = {
-                "usable": False,
-                "reason": f"could not load: {type(e).__name__}: {e}",
-            }
+        ds = datasets.load("electricity")
+        chk = check_ordering(ds.X, "date")
+        out["electricity_ordering"] = chk
+        if chk["usable"]:
+            X = ds.X.rename(columns={"date": TIME_COL})
+            out["electricity"] = compare("electricity", X, ds.y, spec, runs_root)
     g = out["synthetic_drift"]["optimism_gap"]
     stmt = f"Synthetic drift: random folds overstate skill by {g['estimate']:+.3f} [{g['ci_low']:+.3f}, {g['ci_high']:+.3f}] vs forward chaining."
     if "electricity" in out:
@@ -123,3 +109,17 @@ def run(cpus: int = 1, budget: float = 60.0, include_electricity: bool = True) -
         stmt += f" Electricity not used: {out.get('electricity_ordering', {}).get('reason', 'skipped')}."
     out["statement"] = stmt
     return out
+
+
+def main(argv: list[str] | None = None) -> int:
+    """`python -m bench.time_study --check`: is electricity stored in time order? (PREREG section 8)"""
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--check", action="store_true", required=True)
+    ap.parse_args(argv)
+    chk = check_ordering(datasets.load("electricity").X, "date")
+    print(json.dumps(chk, indent=2))
+    return 0 if chk["usable"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

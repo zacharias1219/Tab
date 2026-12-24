@@ -33,6 +33,25 @@ def bootstrap_mean_ci(
     return mean, float(min(lo, mean)), float(max(hi, mean))
 
 
+def bootstrap_diff_ci(
+    a: NDArray[np.floating],
+    b: NDArray[np.floating],
+    n_resamples: int = DEFAULT_RESAMPLES,
+    seed: int = DEFAULT_SEED,
+    level: float = LEVEL,
+) -> tuple[float, float, float]:
+    """Percentile bootstrap of mean(a) - mean(b) for unpaired samples: each side is resampled on its own."""
+    x, y = np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64)
+    if x.size == 0 or y.size == 0:
+        raise ValueError("no values")
+    rng = np.random.RandomState(seed)
+    ma = x[rng.randint(0, x.size, size=(n_resamples, x.size))].mean(axis=1)
+    mb = y[rng.randint(0, y.size, size=(n_resamples, y.size))].mean(axis=1)
+    alpha = (1 - level) / 2
+    lo, hi = np.quantile(ma - mb, [alpha, 1 - alpha])
+    return float(x.mean() - y.mean()), float(lo), float(hi)
+
+
 def verdict(diffs: NDArray[np.floating], **kw: float) -> str:
     """'win' if the CI of the mean difference is above 0, 'loss' if below, else 'tie'.
 

@@ -34,6 +34,7 @@ SYSTEMS: dict[str, str] = {
     "tab": "bench.systems.tab",
     "tab_fixed": "bench.systems.tab_fixed",
     "tab_nostack": "bench.systems.tab_nostack",
+    "tab_time": "bench.systems.tab_time",
     "flaml": "bench.systems.flaml",
     "autogluon": "bench.systems.autogluon",
 }
@@ -201,6 +202,17 @@ def _validate_outputs(
     return proba, list(meta["classes"]), log
 
 
+class SettingsMismatch(ValueError):
+    """A finished run on disk was measured under another ceiling or CPU count."""
+
+
+def write_atomic(path: Path, text: str) -> None:
+    """Write then rename, so a crash never leaves half a file under the final name."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def _load_record(rd: Path) -> dict[str, Any] | None:
     p = rd / "record.json"
     if not p.exists():
@@ -233,6 +245,11 @@ def run_one(
     if resume:
         rec = _load_record(rd)
         if rec is not None:
+            if (rec["budget_s"], rec["n_cpus"]) != (float(budget_s), int(cpus)):
+                raise SettingsMismatch(
+                    f"{rd} was measured at {rec['budget_s']:g} s and {rec['n_cpus']} CPUs, but this run asks for "
+                    f"{budget_s:g} s and {cpus} CPUs. Pass the same settings, or another folder with --runs."
+                )
             return rec
     if rd.exists():
         shutil.rmtree(rd)  # a partial run without a valid record is redone (ADR-004)
@@ -281,9 +298,7 @@ def run_one(
     elif m.status == "oom":
         rec["error"] = f"killed: process tree exceeded {mem_limit_gb} GB"
     elif m.status == "error":
-        rec["error"] = (
-            f"exit code {m.returncode}: {_tail(rd / 'stderr.log')}" or f"exit code {m.returncode}"
-        )
+        rec["error"] = f"exit code {m.returncode}: {_tail(rd / 'stderr.log')}"
     else:
         try:
             proba, classes, log = _validate_outputs(rd, system, split.n_test, budget_s, seed)
@@ -305,5 +320,5 @@ def run_one(
             rec["status"] = "error"
             rec["error"] = f"{type(e).__name__}: {e}"[:2000]
             rec["scores"] = None
-    (rd / "record.json").write_text(json.dumps(rec, indent=2), encoding="utf-8")
+    write_atomic(rd / "record.json", json.dumps(rec, indent=2))
     return rec

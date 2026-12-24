@@ -22,6 +22,7 @@ from bench import paths
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 TARGET = "__y"
+TIME_COL = "__time"  # name the time-aware study gives the time column
 OPENML_API = "https://www.openml.org/api/v1/json"
 
 
@@ -194,6 +195,17 @@ def load(name: str) -> Dataset:
             if entry.get("name") == name:
                 return load_openml_task(int(entry["task_id"]), name)
     raise ValueError(f"unknown dataset {name!r}: not a fixture and not in {paths.SELECTED.name}")
+
+
+def preload(names: list[str]) -> list[str]:
+    """Load every dataset once (which downloads and checks it). Returns one message per failure."""
+    broken = []
+    for name in dict.fromkeys(names):
+        try:
+            load(name)
+        except Exception as e:
+            broken.append(f"{name}: {type(e).__name__}: {e}")
+    return broken
 
 
 # --------------------------------------------------------------------------------------------

@@ -1,42 +1,24 @@
 """Tab under the harness: time mode with the controller on (the default system)."""
 
-import json
-import os
-
+from bench import params
 from bench.systems._common import run_system
-from tab import ControllerConfig, Tab, __version__
-
-TUNED = os.path.join(os.path.dirname(__file__), "..", "..", "prereg", "tuned_params.json")
+from tab import Tab, __version__
 
 
-def tuned() -> dict:
-    """Parameters set on the development pool (PREREG section 5); empty means provisional defaults."""
-    if os.path.exists(TUNED):
-        with open(TUNED, encoding="utf-8") as f:
-            return json.load(f)
-    return {}
-
-
-def controller_config(enabled: bool = True) -> ControllerConfig:
-    t = tuned()
-    if t:
-        return ControllerConfig(
-            window=int(t["controller_window"]), delta=float(t["controller_delta"]), enabled=enabled
-        )
-    return ControllerConfig(enabled=enabled)
-
-
-def make_fit_predict(controller_on: bool = True, stacking: bool = True):
+def make_fit_predict(
+    controller_on: bool = True, stacking: bool = True, time_col: str | None = None
+):
     def fit_predict(train, y, test, ctx):
-        t = tuned()
+        t = params.load()
         m = Tab(
             ceiling_s=ctx.remaining_s(),
             seed=ctx.seed,
             n_jobs=ctx.cpus,
-            controller=controller_config(controller_on),
+            controller=t.controller(controller_on),
             stacking=stacking,
-            calibrate=bool(t.get("calibrate", True)),
-            leak_threshold=t.get("leak_threshold"),
+            calibrate=t.calibrate,
+            leak_threshold=t.leak_threshold,
+            time_col=time_col,
         )
         m.fit(train, y)
         p = m.predict_proba(test)
@@ -53,7 +35,7 @@ def make_fit_predict(controller_on: bool = True, stacking: bool = True):
                 "fit_wall_s": r.actual_wall_s,
                 "n_failed_trials": r.n_failed_trials,
                 "leak_flags": r.leak_flags,
-                "provisional_params": not bool(t),
+                "provisional_params": t.provisional,
                 "history": r.history,
             },
         }

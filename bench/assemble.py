@@ -15,15 +15,18 @@ import numpy as np
 import psutil
 
 import evalkit
-from bench import datasets, paths, runner
+from bench import datasets, params, paths, runner
+from bench.grid import to_jsonable
 from evalkit.headline import build_headline, compare_systems
 from evalkit.schema import validate
+from evalkit.stats import bootstrap_mean_ci, verdict
 
 PRIMARY = "tab"
 NOT_BASELINES = {
     "prior",
     "tab_fixed",
     "tab_nostack",
+    "tab_time",
 }  # stub and study arms are not headline baselines
 NFR3_LIMIT_GB = 8.0
 
@@ -112,7 +115,7 @@ def collect(
     return out
 
 
-def _skill(rec: dict[str, Any]) -> float:
+def run_skill(rec: dict[str, Any]) -> float:
     """PREREG section 1: a failed run scores as the class-prior predictor (S = 0)."""
     return float(rec["scores"]["skill"]) if rec["status"] == "ok" else 0.0
 
@@ -127,7 +130,7 @@ def per_dataset_table(runs: list[dict[str, Any]]) -> dict[str, dict[str, dict[st
         ok = [r for r in rs if r["status"] == "ok"]
         tab[s][d] = {
             "folds": [r["fold"] for r in rs],
-            "skill": np.array([_skill(r) for r in rs]),
+            "skill": np.array([run_skill(r) for r in rs]),
             "auc": np.array([r["scores"]["auc"] for r in ok if r["scores"]["auc"] is not None]),
             "log_loss": [r["scores"]["log_loss"] if r["status"] == "ok" else None for r in rs],
             "actual_s": [r["actual_wall_s"] for r in rs],
@@ -161,8 +164,6 @@ def analyses(
             if s != primary and primary in table and d in table[primary]:
                 a, b = table[primary][d]["skill"], v["skill"]
                 n = min(a.size, b.size)
-                from evalkit.stats import bootstrap_mean_ci, verdict
-
                 diff = a[:n] - b[:n]
                 m, lo, hi = bootstrap_mean_ci(diff)
                 row["vs_primary"] = {
@@ -262,8 +263,6 @@ def assemble(
     allow_missing: bool = False,
     studies: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    from tab import config as tab_config
-
     runs = collect(runs_root, systems, dsets, folds, seed, allow_missing)
     if not runs:
         raise ValueError("no run records found")
@@ -285,28 +284,15 @@ def assemble(
             "systems": list(systems),
             "datasets": list(dsets),
             "n_cpus": int(cpus),
-            "provisional_params": bool(
-                tab_config.PROVISIONAL
-                and not (paths.ROOT / "prereg" / "tuned_params.json").exists()
-            ),
+            "provisional_params": params.load().provisional,
         },
         "runs": runs,
         "analyses": an,
         "headline": headline,
     }
-    doc = json.loads(json.dumps(doc, default=_json_default))
+    doc = json.loads(json.dumps(doc, default=to_jsonable))
     validate(doc, "results")
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+    runner.write_atomic(out_path, json.dumps(doc, indent=2))
     return doc
-
-
-def _json_default(o: Any) -> Any:
-    if isinstance(o, np.ndarray):
-        return o.tolist()
-    if isinstance(o, (np.floating, np.integer)):
-        return o.item()
-    if isinstance(o, np.bool_):
-        return bool(o)
-    raise TypeError(type(o))

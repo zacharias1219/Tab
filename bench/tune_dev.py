@@ -17,6 +17,7 @@ import numpy as np
 
 from bench import assemble as asm
 from bench import datasets, devpool, paths, runner
+from bench.grid import GridSpec, run_grid
 from tab.config import ControllerConfig
 from tab.controller import simulate
 from tab.leak import detect_leaks
@@ -74,8 +75,9 @@ def choose_threshold(rates: dict[float, float]) -> float:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--cpus", type=int, default=1)
-    ap.add_argument("--runs", default=str(paths.RUNS.parent / "runs_dev"))
+    ap.add_argument("--runs", default=str(paths.runs_for("dev")))
     ap.add_argument("--folds", default="0,1,2,3,4")
+    ap.add_argument("--mem-limit-gb", type=float, default=12.0)
     a = ap.parse_args(argv)
     sel = datasets.selected_list()
     if sel.get("status") != "frozen" or not datasets.check_frozen():
@@ -85,19 +87,17 @@ def main(argv: list[str] | None = None) -> int:
     dev = devpool.draw_dev_pool(sel["eligible"], drawn)
     folds = [int(f) for f in a.folds.split(",")]
     root = Path(a.runs)
-    names = []
-    for tid in dev:
-        ds = datasets.load_openml_task(tid, f"task{tid}")
-        names.append(ds.name)
-        for f in folds:
-            sp = datasets.write_split(ds, f)
-            runner.run_one("tab_fixed", ds.name, tid, f, 0, BUDGET, a.cpus, sp, root)
+    names = [f"task{tid}" for tid in dev]
+    pool = [datasets.load_openml_task(tid, n) for tid, n in zip(dev, names, strict=True)]
+    run_grid(
+        ["tab_fixed"], pool, folds, GridSpec(BUDGET, a.cpus, mem_limit_gb=a.mem_limit_gb), root
+    )
     runs = asm.collect(root, ["tab_fixed"], names, folds, 0, allow_missing=False)
 
     # non-inferiority margin: 0.5 x median over dev datasets of fold-to-fold std of S
     stds = []
     for n in names:
-        s = [asm._skill(r) for r in runs if r["dataset"] == n]
+        s = [asm.run_skill(r) for r in runs if r["dataset"] == n]
         stds.append(float(np.std(s, ddof=1)))
     margin = 0.5 * float(np.median(stds))
 
@@ -116,8 +116,7 @@ def main(argv: list[str] | None = None) -> int:
     rates = {}
     for t in THRESH_GRID:
         flagged = total = 0
-        for tid in dev:
-            ds = datasets.load_openml_task(tid, f"task{tid}")
+        for ds in pool:
             tr, _ = ds.folds[0]
             rep = detect_leaks(ds.X.iloc[tr], ds.y.iloc[tr], threshold=t, null_columns=0)
             col_flags = [f for f in rep.flags if f["column"] is not None]
@@ -145,7 +144,7 @@ def main(argv: list[str] | None = None) -> int:
             "ece_after_mean": float(np.mean(ece_a)) if ece_a else None,
         },
     }
-    target = paths.ROOT / "prereg" / "tuned_params.json"
+    target = paths.TUNED
     target.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
     print(f"wrote {target}. Commit it before any tier-1 result.")
     return 0
