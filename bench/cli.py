@@ -155,17 +155,21 @@ def cmd_verify(a) -> int:
 
 
 def cmd_freeze(a) -> int:
-    sel = datasets.selected_list()
-    if len(sel.get("tier1", [])) != 20 or len(sel.get("tier2", [])) != 8:
-        log("refusing: tier1 must list 20 tasks and tier2 8 tasks")
-        return 2
     if paths.SELECTED_SHA.exists():
         log("already frozen; changing the list after freeze violates HF-2")
         return 2
+    sel = datasets.selected_list(paths.SELECTED)
+    problems = datasets.selection_problems(sel)
+    if problems:
+        for p in problems:
+            log(f"refusing: {p}")
+        return 2
     sel["status"] = "frozen"
-    paths.SELECTED.write_text(json.dumps(sel, indent=2) + "\n", encoding="utf-8")
-    paths.SELECTED_SHA.write_text(datasets.file_sha256(paths.SELECTED) + "\n", encoding="utf-8")
-    log(f"frozen: {paths.SELECTED_SHA.read_text().strip()} — commit both files now")
+    # newline="\n": the hash must be of the bytes Git commits, also when frozen on Windows
+    paths.SELECTED.write_text(json.dumps(sel, indent=2) + "\n", encoding="utf-8", newline="\n")
+    sha = datasets.file_sha256(paths.SELECTED)
+    paths.SELECTED_SHA.write_text(sha + "\n", encoding="utf-8", newline="\n")
+    log(f"frozen: {sha} — commit both files now")
     return 0
 
 

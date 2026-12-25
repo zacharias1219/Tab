@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import urllib.request
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,10 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures"
 TARGET = "__y"
 TIME_COL = "__time"  # name the time-aware study gives the time column
 OPENML_API = "https://www.openml.org/api/v1/json"
+SECTIONS = ("tier1", "tier2", "dev_pool", "extra")  # where `load` looks a name up, in this order
+N_TIER1, N_TIER2, N_ELIGIBLE = 20, 8, 54  # PREREG sections 4 and 5: 20 + 8 drawn, 34 left over
+FOLDS = [0, 1, 2, 3, 4]
+TIME_STUDY = "electricity"  # PREREG section 8
 
 
 @dataclass
@@ -68,6 +73,79 @@ def check_frozen(selected: Path = paths.SELECTED, sha_file: Path = paths.SELECTE
 
 def selected_list(selected: Path = paths.SELECTED) -> dict[str, Any]:
     return json.loads(Path(selected).read_text(encoding="utf-8"))
+
+
+def _is_id(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _repeated(values: list[Any]) -> list[Any]:
+    return [v for v, n in Counter(values).items() if n > 1]
+
+
+def _entry_problems(section: str, entries: list[Any]) -> list[str]:
+    out = []
+    for i, e in enumerate(entries, 1):
+        if not (
+            isinstance(e, dict) and isinstance(e.get("name"), str) and _is_id(e.get("task_id"))
+        ):
+            out.append(f"{section} entry {i} needs a name and a whole-number task_id, got {e!r}")
+            continue
+        try:
+            paths.check_name(e["name"], "dataset name")
+        except ValueError as err:
+            out.append(f"{section} entry {i}: {err}")
+        if e["name"].lower().startswith("fixture_"):
+            out.append(f"{section} entry {i}: {e['name']!r} is the name of a bundled test table")
+    return out
+
+
+def selection_problems(sel: dict[str, Any]) -> list[str]:
+    """Every reason why this dataset list must not be frozen (PREREG sections 4, 5 and 8)."""
+    out = []
+    lists = {k: sel.get(k) or [] for k in (*SECTIONS, "eligible")}
+    for key, value in lists.items():
+        if not isinstance(value, list):
+            return [f"{key} must be a list"]
+    eligible = lists["eligible"]
+    for key, noun, want in (
+        ("tier1", "tasks", N_TIER1),
+        ("tier2", "tasks", N_TIER2),
+        ("eligible", "task ids", N_ELIGIBLE),
+    ):
+        if len(lists[key]) != want:
+            out.append(f"{key} lists {len(lists[key])} {noun}, need {want}")
+    out += [f"eligible has {v!r}, which is not a whole number" for v in eligible if not _is_id(v)]
+    ids = {v for v in eligible if _is_id(v)}
+    out += [f"eligible repeats {t}" for t in _repeated([v for v in eligible if _is_id(v)])]
+    if sel.get("folds") != FOLDS:
+        out.append(f"folds must be {FOLDS}, got {sel.get('folds')}")
+
+    bad_entries = [p for key in SECTIONS for p in _entry_problems(key, lists[key])]
+    if bad_entries:
+        return out + bad_entries  # the checks below need well-formed entries
+
+    t1, t2 = ([e["task_id"] for e in lists[key]] for key in ("tier1", "tier2"))
+    for key, tasks in (("tier1", t1), ("tier2", t2)):
+        out += [f"{key} repeats task {t}" for t in _repeated(tasks)]
+        out += [f"{key} task {t} is not in eligible" for t in dict.fromkeys(tasks) if t not in ids]
+    out += [f"task {t} is in both tier1 and tier2" for t in sorted(set(t1) & set(t2))]
+    # run records are kept in one folder per name, and Windows ignores case in folder names
+    drawn: dict[str, str] = {}
+    for e in lists["tier1"] + lists["tier2"]:
+        if e["name"].lower() in drawn:
+            out.append(f"the name {drawn[e['name'].lower()]!r} is used twice in tier1 and tier2")
+        drawn.setdefault(e["name"].lower(), e["name"])
+    tasks_of: dict[str, set[int]] = {}
+    for key in SECTIONS:
+        for e in lists[key]:
+            tasks_of.setdefault(e["name"], set()).add(e["task_id"])
+    for name, tids in tasks_of.items():
+        if len(tids) > 1:
+            out.append(f"the name {name!r} stands for tasks {' and '.join(map(str, sorted(tids)))}")
+    if TIME_STUDY not in tasks_of:
+        out.append(f"no entry named {TIME_STUDY!r} (the time-aware study loads it)")
+    return out
 
 
 def record_or_check_sha(manifest: Path, key: str, f: Path) -> str:
@@ -190,8 +268,8 @@ def load(name: str) -> Dataset:
     if name.startswith("openml:"):
         return load_openml_task(int(name.split(":", 1)[1]))
     sel = selected_list()
-    for tier in ("tier1", "tier2", "dev_pool", "extra"):
-        for entry in sel.get(tier, []):
+    for section in SECTIONS:
+        for entry in sel.get(section, []):
             if entry.get("name") == name:
                 return load_openml_task(int(entry["task_id"]), name)
     raise ValueError(f"unknown dataset {name!r}: not a fixture and not in {paths.SELECTED.name}")

@@ -145,7 +145,7 @@ def main(argv: list[str] | None = None) -> int:
         },
     }
     target = paths.TUNED
-    target.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
+    target.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8", newline="\n")
     print(f"wrote {target}. Commit it before any tier-1 result.")
     return 0
 
