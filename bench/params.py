@@ -32,9 +32,9 @@ class Tuned:
         return ControllerConfig(window=self.window, delta=self.delta, enabled=enabled)
 
 
-def load(path: Path = paths.TUNED) -> Tuned:
+def load(path: Path | None = None) -> Tuned:
     """Values set on the development pool, or the library defaults marked provisional."""
-    path = Path(path)
+    path = Path(path or paths.TUNED)
     if not path.exists():
         return Tuned()
     d = json.loads(path.read_text(encoding="utf-8"))

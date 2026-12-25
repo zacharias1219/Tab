@@ -82,6 +82,7 @@
         "status": {"enum": ["ok", "error", "timeout", "oom"]},
         "error": {"type": ["string", "null"]},
         "exit_code": {"type": ["integer", "null"]},
+        "setup_sha256": {"$ref": "#/$defs/sha256", "description": "Code, library versions and tuned parameters the run depended on"},
         "proba_sha256": {"oneOf": [{"$ref": "#/$defs/sha256"}, {"type": "null"}]},
         "budget_ratio": {"type": "number", "exclusiveMinimum": 0},
         "within_nfr1": {"type": "boolean"},
@@ -132,6 +133,7 @@
         "metric": {"const": "skill_score_log_loss"},
         "system": {"$ref": "#/$defs/system_name"},
         "is_claim": {"type": "boolean"},
+        "not_a_claim_because": {"type": "array", "items": {"type": "string", "minLength": 1}},
         "statement": {"type": "string", "minLength": 1},
         "comparisons": {"type": "array", "items": {"$ref": "#/$defs/comparison"}}
       }
@@ -156,6 +158,34 @@
           }
         },
         "cost": {"type": "array", "items": {"type": "object"}},
+        "dataset_sizes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["dataset", "n_train", "n_features", "n_classes"],
+            "properties": {
+              "dataset": {"type": "string"},
+              "n_train": {"type": "integer", "minimum": 1},
+              "n_features": {"type": "integer", "minimum": 1},
+              "n_classes": {"type": "integer", "minimum": 2}
+            }
+          }
+        },
+        "redone_runs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["run_id", "reason", "status", "actual_wall_s"],
+            "properties": {
+              "run_id": {"type": "string"},
+              "reason": {"type": "string", "minLength": 1},
+              "status": {"enum": ["ok", "error", "timeout", "oom"]},
+              "actual_wall_s": {"type": "number"}
+            }
+          }
+        },
         "floor_check": {"type": "object"},
         "leak_study": {"type": "object"},
         "controller_study": {"type": "object"},

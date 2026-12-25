@@ -6,11 +6,13 @@ python -m bench.cli repro-full          frozen tier 1 x 5 folds, every system, p
 python -m bench.cli verify              recompute every score from runs/ and compare
 python -m bench.cli freeze              lock bench/selected_datasets.json (HF-2)
 python -m bench.cli page --results F    build the static page
+python -m bench.cli redo ...            set one finished run aside, with a published reason
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 import time
@@ -18,7 +20,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from bench import assemble as asm
-from bench import datasets, params, paths
+from bench import datasets, params, paths, runner
 from bench.grid import GridSpec, log, run_grid, run_studies
 from report.build import build_page
 
@@ -83,6 +85,27 @@ def cmd_repro(a) -> int:
     return 0
 
 
+def _study_inputs(study: str, runs_root: Path, tuned: params.Tuned, spec: GridSpec) -> str:
+    """Changes whenever anything the study was computed from changes, its run records included."""
+    root = {
+        "stacking_ablation": runs_root,
+        "controller_study": paths.sibling(runs_root, "controller"),
+        "time_study": paths.sibling(runs_root, "time"),
+    }.get(study)
+    h = hashlib.sha256(f"{asm.dataset_list_sha()} {tuned} {spec}".encode())
+    h.update(runner.setup_sha("tab", runner.SYSTEMS["tab"]).encode())
+    for f in sorted(root.glob("*/*/*/record.json")) if root else []:
+        h.update(f.relative_to(root).as_posix().encode() + f.read_bytes())
+    return h.hexdigest()
+
+
+def cmd_redo(a) -> int:
+    root = Path(a.runs or paths.runs_for("full"))
+    kept = runner.redo(root, a.system, a.dataset, a.fold, 0, a.reason)
+    log(f"set aside as {kept}; the next repro-full measures it again and publishes the reason")
+    return 0
+
+
 def cmd_full(a) -> int:
     from bench import ablation, controller_study, leak_study, time_study
 
@@ -128,7 +151,7 @@ def cmd_full(a) -> int:
                 "time_study": lambda: time_study.run(spec, paths.sibling(runs_root, "time")),
             },
             paths.sibling(runs_root, "studies"),
-            fingerprint=f"{asm.dataset_list_sha()} {tuned} {spec}",
+            fingerprint=lambda study: _study_inputs(study, runs_root, tuned, spec),
         )
         if failed:
             log("not assembled: " + "; ".join(f"{k}: {v}" for k, v in failed.items()))
@@ -178,7 +201,7 @@ def cmd_page(a) -> int:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="bench.cli")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("skeleton", "repro", "repro-full", "verify", "freeze", "page"):
+    for name in ("skeleton", "repro", "repro-full", "verify", "freeze", "page", "redo"):
         p = sub.add_parser(name)
         p.add_argument("--runs", help="folder for run records (default: runs/<mode>)")
         p.add_argument("--cpus", type=int, default=1)
@@ -190,6 +213,11 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--provisional", action="store_true")
             p.add_argument("--skip-studies", action="store_true")
             p.add_argument("--mem-limit-gb", type=float, default=12.0)
+        if name == "redo":
+            p.add_argument("--system", required=True)
+            p.add_argument("--dataset", required=True)
+            p.add_argument("--fold", type=int, required=True)
+            p.add_argument("--reason", required=True, help="published with the results")
         if name in ("verify", "page"):
             p.add_argument("--results", required=True)
         if name == "page":
@@ -202,6 +230,7 @@ def main(argv: list[str] | None = None) -> int:
         "verify": cmd_verify,
         "freeze": cmd_freeze,
         "page": cmd_page,
+        "redo": cmd_redo,
     }[a.cmd]
     return fn(a)
 

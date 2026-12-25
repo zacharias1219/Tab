@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import json
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +19,6 @@ from tab.nested import outer_splits
 from tab.time_split import forward_chaining_splits
 
 ONSET = 0.6
-SYNTHETIC_BUDGET = 20.0
 N_SPLITS = 5
 
 
@@ -47,7 +45,9 @@ def compare(
     name: str, X: pd.DataFrame, y: pd.Series, spec: grid.GridSpec, runs_root: Path
 ) -> dict[str, Any]:
     """Tab on random folds against Tab on forward-chaining folds, both through the runner. In the
-    forward arm Tab is also told the time column, so its inner folds are forward-chaining as well."""
+    forward arm Tab is also told the time column, so its inner folds are forward-chaining as well.
+    Tab never uses that column as a feature, so the random arm does not get it either: the gap must
+    come from the split alone."""
     y = y.astype(str)
     order = np.argsort(pd.to_numeric(X[TIME_COL]).to_numpy(), kind="mergesort")
     X, y = X.iloc[order].reset_index(drop=True), y.iloc[order].reset_index(drop=True)
@@ -61,10 +61,15 @@ def compare(
         ),
     }
     out: dict[str, Any] = {}
+    runs = []
     for key, (system, ds_name, splits) in arms.items():
-        ds = datasets.Dataset(ds_name, None, X, y, sorted(y.unique()), splits, "time_study")
+        table = X if system == "tab_time" else X.drop(columns=[TIME_COL])
+        ds = datasets.Dataset(ds_name, None, table, y, sorted(y.unique()), splits, "time_study")
         recs = grid.run_grid([system], [ds], folds, spec, runs_root)
         out[key] = [asm.run_skill(r) for r in recs]
+        runs += recs
+    out["failures"] = asm.failures(runs)
+    out["note"] = asm.failure_note(runs)
     m, lo, hi = bootstrap_diff_ci(np.array(out["skill_random"]), np.array(out["skill_forward"]))
     return {**out, "optimism_gap": {"estimate": m, "ci_low": lo, "ci_high": hi}}
 
@@ -88,10 +93,9 @@ def run(
 ) -> dict[str, Any]:
     out: dict[str, Any] = {}
     Xs, ys = synthetic_drift(n)
-    drift = replace(spec, budget_s=min(spec.budget_s, SYNTHETIC_BUDGET))
     out["synthetic_drift"] = {
         "onset": ONSET,
-        **compare("drift", Xs.rename(columns={"t": TIME_COL}), ys, drift, runs_root),
+        **compare("drift", Xs.rename(columns={"t": TIME_COL}), ys, spec, runs_root),
     }
     if include_electricity:
         ds = datasets.load("electricity")
@@ -107,7 +111,9 @@ def run(
         stmt += f" Electricity: optimism gap {e['estimate']:+.3f} [{e['ci_low']:+.3f}, {e['ci_high']:+.3f}]."
     else:
         stmt += f" Electricity not used: {out.get('electricity_ordering', {}).get('reason', 'skipped')}."
-    out["statement"] = stmt
+    arms = [out[k] for k in ("synthetic_drift", "electricity") if k in out]
+    out["failures"] = [f for a in arms for f in a["failures"]]
+    out["statement"] = stmt + "".join(a.pop("note") for a in arms)
     return out
 
 

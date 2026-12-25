@@ -21,6 +21,7 @@ def make_fit_predict(
             time_col=time_col,
         )
         m.fit(train, y)
+        m.write_leaderboard(ctx.out / "leaderboard.json")
         p = m.predict_proba(test)
         r = m.report_
         log = {

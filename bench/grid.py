@@ -89,10 +89,15 @@ def to_jsonable(o: Any) -> Any:
 
 
 def run_studies(
-    studies: dict[str, Callable[[], dict[str, Any]]], out_dir: Path, fingerprint: str
+    studies: dict[str, Callable[[], dict[str, Any]]],
+    out_dir: Path,
+    fingerprint: str | Callable[[str], str],
 ) -> tuple[dict[str, Any], dict[str, str]]:
     """Run each study once and save it. A saved study is reused while its inputs (`fingerprint`) are
-    unchanged. One failing study never costs the others. Returns (results, errors by name)."""
+    unchanged. A callable fingerprint gets the study's name and is taken again once it is done, since
+    a study adds runs.
+    One failing study never costs the others. Returns (results, errors by name)."""
+    current = fingerprint if callable(fingerprint) else lambda name: str(fingerprint)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     done: dict[str, Any] = {}
@@ -101,15 +106,15 @@ def run_studies(
         f = out_dir / f"{name}.json"
         if f.exists():
             saved = json.loads(f.read_text(encoding="utf-8"))
-            if saved.get("fingerprint") == fingerprint:
+            if saved.get("fingerprint") == current(name):
                 done[name] = saved["result"]
                 log(f"study {name}: already done")
                 continue
         try:
             log(f"study {name}: started")
-            text = json.dumps(
-                {"fingerprint": fingerprint, "result": fn()}, indent=2, default=to_jsonable
-            )
+            result = fn()
+            entry = {"fingerprint": current(name), "result": result}
+            text = json.dumps(entry, indent=2, default=to_jsonable, allow_nan=False)
         except Exception as e:
             failed[name] = f"{type(e).__name__}: {e}"
             log(f"study {name}: FAILED {failed[name]}")

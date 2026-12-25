@@ -12,6 +12,15 @@ DEFAULT_SEED = 20261116
 LEVEL = 0.95
 
 
+def _finite(values: NDArray[np.floating]) -> NDArray[np.float64]:
+    v = np.asarray(values, dtype=np.float64)
+    if v.size == 0:
+        raise ValueError("no values")
+    if not np.isfinite(v).all():
+        raise ValueError("scores must be finite: an interval over NaN would read as a tie")
+    return v
+
+
 def bootstrap_mean_ci(
     values: NDArray[np.floating],
     n_resamples: int = DEFAULT_RESAMPLES,
@@ -19,9 +28,7 @@ def bootstrap_mean_ci(
     level: float = LEVEL,
 ) -> tuple[float, float, float]:
     """Percentile bootstrap of the mean. Returns (mean, low, high)."""
-    v = np.asarray(values, dtype=np.float64)
-    if v.size == 0:
-        raise ValueError("no values")
+    v = _finite(values)
     mean = float(v.mean())
     if v.size == 1:
         return mean, mean, mean
@@ -41,9 +48,7 @@ def bootstrap_diff_ci(
     level: float = LEVEL,
 ) -> tuple[float, float, float]:
     """Percentile bootstrap of mean(a) - mean(b) for unpaired samples: each side is resampled on its own."""
-    x, y = np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64)
-    if x.size == 0 or y.size == 0:
-        raise ValueError("no values")
+    x, y = _finite(a), _finite(b)
     rng = np.random.RandomState(seed)
     ma = x[rng.randint(0, x.size, size=(n_resamples, x.size))].mean(axis=1)
     mb = y[rng.randint(0, y.size, size=(n_resamples, y.size))].mean(axis=1)

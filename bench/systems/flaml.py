@@ -1,4 +1,4 @@
-"""FLAML baseline (bench extra only). Budget: the same ceiling minus time already spent."""
+"""FLAML baseline (bench extra only). Budget: the same ceiling, minus the same reserve as every other system."""
 
 import numpy as np
 
@@ -14,7 +14,7 @@ def fit_predict(train, y, test, ctx):
         y_train=y,
         task="classification",
         metric="log_loss",  # FLAML's own search objective; scoring is still evalkit's alone
-        time_budget=ctx.remaining_s(margin_s=1.0, margin_frac=0.05),
+        time_budget=ctx.remaining_s(),
         n_jobs=ctx.cpus,
         seed=ctx.seed,
         verbose=0,

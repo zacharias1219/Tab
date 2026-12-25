@@ -15,6 +15,9 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
+from functools import cache
+from importlib import metadata
+from importlib.util import find_spec
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +25,7 @@ import numpy as np
 import pandas as pd
 import psutil
 
-from bench import datasets, paths
+from bench import datasets, params, paths
 from evalkit import metrics as ek_metrics
 from evalkit.schema import SchemaError, validate, validate_def
 from evalkit.score import score_predictions
@@ -39,6 +42,9 @@ SYSTEMS: dict[str, str] = {
     "autogluon": "bench.systems.autogluon",
 }
 TIMEOUT_FACTOR = 1.5
+# PREREG section 3: the floors run to completion. The cap only catches a hung process.
+FLOORS = {"prior", "logreg", "hgb_default"}
+FLOOR_CAP_S = 3600.0
 NFR1_FACTOR = 1.10
 POLL_S = 0.05
 THREAD_VARS = (
@@ -48,6 +54,44 @@ THREAD_VARS = (
     "NUMEXPR_NUM_THREADS",
     "VECLIB_MAXIMUM_THREADS",
 )
+
+
+def kill_after_s(system: str, budget_s: float) -> float:
+    limit = TIMEOUT_FACTOR * budget_s
+    return max(limit, FLOOR_CAP_S) if system in FLOORS else limit
+
+
+@cache
+def _source_sha(files: tuple[Path, ...]) -> str:
+    h = hashlib.sha256()
+    for f in files:
+        h.update(f.name.encode() + b"\0" + f.read_bytes())
+    return h.hexdigest()
+
+
+def setup_sha(system: str, module: str) -> str:
+    """Fingerprint of what decides a run's outcome besides the data, seed, ceiling and CPU count:
+    the wrapper's code, the libraries, and for Tab its own code and the tuned parameters."""
+    spec = find_spec(module)
+    files = [paths.ROOT / "bench" / "systems" / "_common.py"]
+    if spec is not None and spec.origin:
+        files.append(Path(spec.origin))
+    parts = []
+    is_tab = system == "tab" or system.startswith("tab_")
+    if is_tab:
+        files += [paths.ROOT / "bench" / "systems" / "tab.py", paths.ROOT / "bench" / "params.py"]
+        files += sorted((paths.ROOT / "tab").glob("*.py"))
+        parts.append(repr(params.load()))
+    elif system in FLOORS:
+        files.append(paths.ROOT / "tab" / "preprocess.py")
+    libraries = {"flaml": ["flaml"], "autogluon": ["autogluon.tabular"]}.get(system, [])
+    for lib in ["numpy", "pandas", "scikit-learn", *libraries]:
+        try:
+            parts.append(f"{lib} {metadata.version(lib)}")
+        except metadata.PackageNotFoundError:
+            parts.append(f"{lib} missing")
+    text = "\n".join([_source_sha(tuple(files)), *parts])
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
 @dataclass
@@ -160,7 +204,7 @@ def build_command(
     ]
 
 
-def _sha256(path: Path) -> str:
+def file_sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
@@ -173,7 +217,7 @@ def _tail(path: Path, n: int = 1500) -> str:
 
 def _validate_outputs(
     rd: Path, system: str, n_test: int, budget_s: float, seed: int
-) -> tuple[np.ndarray, list[str], dict[str, Any]]:
+) -> tuple[list[str], dict[str, Any]]:
     meta_path, proba_path = rd / "meta.json", rd / "proba.npy"
     if not meta_path.exists() or not proba_path.exists():
         raise ValueError("system did not write proba.npy and meta.json")
@@ -199,11 +243,11 @@ def _validate_outputs(
     if (rd / "system_log.json").exists():
         log = json.loads((rd / "system_log.json").read_text(encoding="utf-8"))
         validate(log, "system_log")
-    return proba, list(meta["classes"]), log
+    return list(meta["classes"]), log
 
 
 class SettingsMismatch(ValueError):
-    """A finished run on disk was measured under another ceiling or CPU count."""
+    """A finished run on disk was measured with another ceiling, CPU count, code or parameters."""
 
 
 def write_atomic(path: Path, text: str) -> None:
@@ -225,6 +269,60 @@ def _load_record(rd: Path) -> dict[str, Any] | None:
         return None
 
 
+def _check_same_setup(rec: dict[str, Any], rd: Path, want: dict[str, Any]) -> None:
+    names = {
+        "budget_s": "ceiling",
+        "n_cpus": "CPU count",
+        "setup_sha256": "code or tuned parameters",
+    }
+    changed = [f"{names[k]}" for k, v in want.items() if rec.get(k) != v]
+    if changed:
+        raise SettingsMismatch(
+            f"{rd} was measured with a different {' and '.join(changed)}. Mixing the two would make "
+            "the comparison meaningless: restore the old setup, or start over in another folder "
+            "with --runs."
+        )
+
+
+REDONE = "_redone"
+
+
+def redo(runs_root: Path, system: str, dataset: str, fold: int, seed: int, reason: str) -> Path:
+    """Set a finished run aside so that it is measured again, for a cause outside the system (the
+    laptop slept, the disk was full). The old run is kept, and results.json lists it with the reason."""
+    if not reason.strip():
+        raise ValueError("give a reason: it is published with the results")
+    rd = run_dir(runs_root, system, dataset, fold, seed)
+    rec = json.loads((rd / "record.json").read_text(encoding="utf-8"))
+    shelf = Path(runs_root) / REDONE
+    shelf.mkdir(exist_ok=True)
+    kept = shelf / f"{rec['run_id']}__{len(list(shelf.glob(rec['run_id'] + '__*')))}"
+    shutil.move(str(rd), str(kept))
+    entry = {k: rec[k] for k in ("run_id", "status", "actual_wall_s")} | {"reason": reason.strip()}
+    with (shelf / "log.jsonl").open("a", encoding="utf-8", newline="\n") as f:
+        f.write(json.dumps(entry) + "\n")
+    return kept
+
+
+def redone(runs_root: Path) -> list[dict[str, Any]]:
+    log = Path(runs_root) / REDONE / "log.jsonl"
+    if not log.exists():
+        return []
+    return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines() if line]
+
+
+def score_run(rd: Path, meta_classes: list[str], split: datasets.SplitPaths) -> dict[str, Any]:
+    """Score saved probabilities against the withheld labels. Used by the runner and by `verify`."""
+    train = pd.read_parquet(Path(split.split_dir) / "train.parquet", columns=[datasets.TARGET])
+    return score_predictions(
+        np.load(rd / "proba.npy", allow_pickle=False),
+        meta_classes,
+        datasets.read_labels(split),
+        train[datasets.TARGET].astype(str).to_numpy(),
+        datasets.read_classes(split),
+    )
+
+
 def run_one(
     system: str,
     dataset: str,
@@ -242,14 +340,15 @@ def run_one(
     registry = registry or SYSTEMS
     rd = run_dir(runs_root, system, dataset, fold, seed)
     cmd = build_command(system, registry, split.split_dir, budget_s, seed, cpus, rd)
+    setup = {
+        "budget_s": float(budget_s),
+        "n_cpus": int(cpus),
+        "setup_sha256": setup_sha(system, registry[system]),
+    }
     if resume:
         rec = _load_record(rd)
         if rec is not None:
-            if (rec["budget_s"], rec["n_cpus"]) != (float(budget_s), int(cpus)):
-                raise SettingsMismatch(
-                    f"{rd} was measured at {rec['budget_s']:g} s and {rec['n_cpus']} CPUs, but this run asks for "
-                    f"{budget_s:g} s and {cpus} CPUs. Pass the same settings, or another folder with --runs."
-                )
+            _check_same_setup(rec, rd, setup)
             return rec
     if rd.exists():
         shutil.rmtree(rd)  # a partial run without a valid record is redone (ADR-004)
@@ -260,10 +359,11 @@ def run_one(
     env["PYTHONPATH"] = os.pathsep.join([str(paths.ROOT), env.get("PYTHONPATH", "")]).rstrip(
         os.pathsep
     )
+    limit_s = kill_after_s(system, budget_s)
     with open(rd / "stdout.log", "wb") as out, open(rd / "stderr.log", "wb") as err:
         m = measure_tree(
             cmd,
-            timeout_s=TIMEOUT_FACTOR * budget_s,
+            timeout_s=limit_s,
             mem_limit_bytes=int(mem_limit_gb * 2**30) if mem_limit_gb else None,
             env=env,
             cwd=paths.ROOT,
@@ -277,10 +377,9 @@ def run_one(
         "task_id": task_id,
         "fold": int(fold),
         "seed": int(seed),
-        "budget_s": float(budget_s),
+        **setup,
         "actual_wall_s": max(m.wall_s, 1e-6),
         "peak_rss_gb_tree": m.peak_rss_bytes / 2**30,
-        "n_cpus": int(cpus),
         "status": m.status,
         "error": None,
         "exit_code": m.returncode,
@@ -293,7 +392,7 @@ def run_one(
     }
     if m.status == "timeout":
         rec["error"] = (
-            f"killed after {TIMEOUT_FACTOR} x ceiling ({TIMEOUT_FACTOR * budget_s:.1f} s)"
+            f"killed after {limit_s:.1f} s ({limit_s / budget_s:g} x the {budget_s:g} s ceiling)"
         )
     elif m.status == "oom":
         rec["error"] = f"killed: process tree exceeded {mem_limit_gb} GB"
@@ -301,19 +400,9 @@ def run_one(
         rec["error"] = f"exit code {m.returncode}: {_tail(rd / 'stderr.log')}"
     else:
         try:
-            proba, classes, log = _validate_outputs(rd, system, split.n_test, budget_s, seed)
-            y_test = datasets.read_labels(split)
-            y_train = (
-                pd.read_parquet(Path(split.split_dir) / "train.parquet", columns=[datasets.TARGET])[
-                    datasets.TARGET
-                ]
-                .astype(str)
-                .to_numpy()
-            )
-            rec["scores"] = score_predictions(
-                proba, classes, y_test, y_train, datasets.read_classes(split)
-            )
-            rec["proba_sha256"] = _sha256(rd / "proba.npy")
+            classes, log = _validate_outputs(rd, system, split.n_test, budget_s, seed)
+            rec["scores"] = score_run(rd, classes, split)
+            rec["proba_sha256"] = file_sha(rd / "proba.npy")
             rec["stop_reason"] = log.get("stop_reason")
             rec["n_trials"] = log.get("n_trials")
         except Exception as e:

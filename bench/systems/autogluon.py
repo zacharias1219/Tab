@@ -18,7 +18,7 @@ def fit_predict(train, y, test, ctx):
         pred = TabularPredictor(label="__y", eval_metric="log_loss", path=tmp, verbosity=0)
         pred.fit(
             data,
-            time_limit=ctx.remaining_s(margin_s=2.0, margin_frac=0.08),
+            time_limit=ctx.remaining_s(),
             presets="medium_quality",
             num_cpus=ctx.cpus,
             num_gpus=0,

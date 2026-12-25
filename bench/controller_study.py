@@ -64,7 +64,8 @@ def summarize(runs: list[dict[str, Any]], margin: float | None) -> dict[str, Any
         f"over {len(rows)} datasets; non-inferiority margin {margin if margin is not None else 'not set'}. Pre-registered verdict: {verdict}."
     )
     return {
-        "statement": stmt,
+        "statement": stmt + asm.failure_note(runs),
+        "failures": asm.failures(runs),
         "verdict": verdict,
         "compute_saved": {"estimate": ms, "ci_low": ls, "ci_high": hs},
         "score_change": {"estimate": md, "ci_low": ld, "ci_high": hd},

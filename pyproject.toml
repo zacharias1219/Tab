@@ -35,8 +35,13 @@ dev = [
 requires = ["setuptools>=69"]
 build-backend = "setuptools.build_meta"
 
+[tool.uv]
+# FLAML asks for xgboost and AutoGluon for xgboost-cpu; both install into the same folder. With one
+# version for both, it does not matter which one is written last.
+constraint-dependencies = ["xgboost==2.1.4", "xgboost-cpu==2.1.4"]
+
 [tool.setuptools.packages.find]
-include = ["tab*", "evalkit*", "bench*", "report*"]
+include = ["tab*", "evalkit*", "bench*", "report*", "contracts*"]
 
 [tool.setuptools.package-data]
 "*" = ["*.json", "*.csv", "*.md", "*.html", "*.css"]

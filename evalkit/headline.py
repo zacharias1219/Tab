@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -32,8 +32,10 @@ def compare_systems(
     diffs = []
     for d in shared:
         a, b = np.asarray(skill_a[d], float), np.asarray(skill_b[d], float)
-        n = min(a.size, b.size)
-        fold_diff = a[:n] - b[:n]
+        if a.size != b.size:
+            raise ValueError(f"{d}: {a.size} folds against {b.size} folds; pair them first")
+        n = a.size
+        fold_diff = a - b
         diffs.append(float(fold_diff.mean()))
         # one fold cannot carry a per-dataset verdict: it counts as a tie
         v = stats.verdict(fold_diff) if n >= 2 else "tie"
@@ -83,17 +85,30 @@ def _phrase(c: Mapping[str, Any]) -> str:
 
 
 def build_headline(
-    system: str, comparisons: list[dict[str, Any]], n_datasets: int
+    system: str,
+    comparisons: list[dict[str, Any]],
+    n_datasets: int,
+    blockers: Sequence[str] = (),
 ) -> dict[str, Any]:
-    is_claim = n_datasets >= CLAIM_MIN_DATASETS and all(
-        c["verdict"] != "insufficient" for c in comparisons
-    )
+    """The headline sentence. It is a claim only if nothing speaks against calling it one: enough
+    datasets in every comparison, and no `blockers` (reasons only the caller can know)."""
+    reasons = list(blockers)
+    if not comparisons:
+        reasons.append("no baseline was compared")
+    for c in comparisons:
+        if c["n_datasets"] < CLAIM_MIN_DATASETS:
+            reasons.append(
+                f"{c['baseline']} shares only {c['n_datasets']} datasets with {system} "
+                f"(at least {CLAIM_MIN_DATASETS} are needed)"
+            )
+    is_claim = not reasons
     parts = [_phrase(c) for c in comparisons] or ["no baseline compared"]
     prefix = "" if is_claim else f"n = {n_datasets}, not yet a claim. "
     return {
         "metric": "skill_score_log_loss",
         "system": system,
-        "is_claim": bool(is_claim),
+        "is_claim": is_claim,
+        "not_a_claim_because": reasons,
         "statement": prefix + f"{system} skill score (log loss) " + "; ".join(parts) + ".",
         "comparisons": comparisons,
     }

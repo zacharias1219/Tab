@@ -19,6 +19,7 @@ import pandas as pd
 import psutil
 
 TARGET = "__y"
+RESERVE_S, RESERVE_SHARE = 0.5, 0.03
 
 
 @dataclass
@@ -30,11 +31,12 @@ class Context:
     process_start: float
     extra_meta: dict[str, Any] = field(default_factory=dict)
 
-    def remaining_s(self, margin_s: float = 0.5, margin_frac: float = 0.03) -> float:
+    def remaining_s(self) -> float:
         """Budget left for fitting: ceiling minus time already spent since process start
-        (interpreter start-up and imports count) minus a margin for writing outputs."""
+        (interpreter start-up and imports count) minus a reserve for predicting and writing.
+        The reserve is the same for every system, so none gets more search time than another."""
         spent = time.time() - self.process_start
-        return max(self.budget_s - spent - margin_s - margin_frac * self.budget_s, 0.5)
+        return max(self.budget_s - spent - RESERVE_S - RESERVE_SHARE * self.budget_s, 0.5)
 
 
 FitPredict = Callable[
