@@ -61,3 +61,23 @@ def read(repo: Path, commit: str, path: str) -> str | None:
     if entry is None:
         return None
     return git(repo, "cat-file", "blob", entry.split()[2]).replace("\r\n", "\n")
+
+
+def rewrites(repo: Path, path: str) -> list[tuple[str, str]]:
+    """Each (commit, parent) where the parent has the file and the commit has it changed or not at all.
+    Merges are compared with every parent, so a merge that drops one side's version is found too."""
+    touched = {*commits(repo, "HEAD", path), *git(repo, "rev-list", "--merges", "HEAD").split()}
+    out = []
+    for c in commits(repo):
+        if c not in touched:
+            continue
+        now = files(repo, c, path).get(path)
+        for p in parents(repo, c):
+            before = files(repo, p, path).get(path)
+            if before is not None and before != now:
+                out.append((c, p))
+    return out
+
+
+def label(repo: Path, commit: str) -> str:
+    return git(repo, "log", "-1", "--format=%h '%s'", commit).strip()
