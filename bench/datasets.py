@@ -9,11 +9,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import time
+import urllib.error
 import urllib.request
 from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import numpy as np
 import pandas as pd
@@ -28,6 +35,7 @@ OPENML_API = "https://www.openml.org/api/v1/json"
 SECTIONS = ("tier1", "tier2", "dev_pool", "extra")  # where `load` looks a name up, in this order
 N_TIER1, N_TIER2, N_ELIGIBLE = 20, 8, 54  # PREREG sections 4 and 5: 20 + 8 drawn, 34 left over
 FOLDS = [0, 1, 2, 3, 4]
+RETRY_WAITS_S = (2.0, 5.0)  # between the three download tries
 TIME_STUDY = "electricity"  # PREREG section 8
 
 
@@ -157,8 +165,8 @@ def record_or_check_sha(manifest: Path, key: str, f: Path) -> str:
             f"cached file {f} sha256 {h} differs from first download {data[key]} (data drift)"
         )
     data[key] = h
-    manifest.parent.mkdir(parents=True, exist_ok=True)
-    manifest.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+    with _finished_or_absent(manifest) as part:
+        part.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
     return h
 
 
@@ -212,52 +220,124 @@ def parse_split_arff(
     ]
 
 
+def check_folds(folds: list[tuple[np.ndarray, np.ndarray]], n_rows: int) -> None:
+    """A complete cross-validation split: each row is tested once and trains every other fold."""
+    every_row = np.arange(n_rows)
+    for i, (train, test) in enumerate(folds):
+        if not len(train) or not len(test):
+            raise ValueError(f"fold {i} has {len(train)} training and {len(test)} test rows")
+        if not np.array_equal(np.sort(np.concatenate([train, test])), every_row):
+            raise ValueError(f"fold {i} does not use each of the {n_rows} rows exactly once")
+    if not np.array_equal(np.sort(np.concatenate([test for _, test in folds])), every_row):
+        raise ValueError(f"the test folds do not cover each of the {n_rows} rows exactly once")
+
+
+def _damaged(f: Path, why: Exception) -> ValueError:
+    return ValueError(
+        f"cached file is damaged or incomplete ({type(why).__name__}: {why}); delete {f} and run again"
+    )
+
+
+@contextmanager
+def _finished_or_absent(dest: Path) -> Iterator[Path]:
+    """Write to the yielded temporary file; it gets its real name only once it is complete."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(f"{dest.name}.{os.getpid()}.part")
+    try:
+        yield part
+        os.replace(part, dest)
+    finally:
+        part.unlink(missing_ok=True)
+
+
+def _https(url: str) -> str:
+    """OpenML still hands out some http:// addresses for files that it serves over https."""
+    u = urlsplit(url)
+    host = u.hostname or ""
+    if u.scheme == "http" and (host == "openml.org" or host.endswith(".openml.org")):
+        return u._replace(scheme="https", netloc=host).geturl()
+    if u.scheme != "https":
+        raise ValueError(f"only https downloads are allowed, got {url}")
+    return url
+
+
+def _worth_retrying(e: Exception) -> bool:
+    return not isinstance(e, urllib.error.HTTPError) or e.code == 429 or e.code >= 500
+
+
 def _fetch(url: str, dest: Path) -> Path:
-    if not dest.exists():
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        if not url.startswith("https://"):
-            raise ValueError("only https downloads are allowed")
-        with urllib.request.urlopen(url, timeout=120) as r:  # noqa: S310 - https only, checked above
-            dest.write_bytes(r.read())
+    if dest.exists():
+        return dest
+    url = _https(url)
+    for wait in (*RETRY_WAITS_S, None):
+        try:
+            with urllib.request.urlopen(url, timeout=120) as r:  # noqa: S310 - https only, see _https
+                content = r.read()
+            break
+        except (OSError, HTTPException) as e:
+            if not _worth_retrying(e):
+                raise
+            if wait is None:
+                tries = len(RETRY_WAITS_S) + 1
+                raise OSError(f"cannot download {url} after {tries} tries: {e}") from e
+            time.sleep(wait)
+    with _finished_or_absent(dest) as part:
+        part.write_bytes(content)
     return dest
+
+
+def _task_source(tjson: Path) -> tuple[int, str, str]:
+    """(dataset id, target column, split file address) of a downloaded task description."""
+    try:
+        task = json.loads(tjson.read_text(encoding="utf-8"))["task"]
+        inputs = {i["name"]: i for i in task["input"]}
+        source = inputs["source_data"]["data_set"]
+        procedure = inputs["estimation_procedure"]["estimation_procedure"]
+        return int(source["data_set_id"]), source["target_feature"], procedure["data_splits_url"]
+    except (KeyError, TypeError, ValueError) as e:
+        raise _damaged(tjson, e) from e
 
 
 def load_openml_task(
     task_id: int, name: str | None = None, cache: Path = paths.OPENML_CACHE, n_folds: int = 5
 ) -> Dataset:
     """Load an OpenML task: dataset via sklearn.fetch_openml (cached), splits from the task's ARFF.
-    Every downloaded file is sha256-recorded on first download and checked afterwards."""
+    Every downloaded file is checked, then sha256-recorded, and compared with that record afterwards."""
     from sklearn.datasets import fetch_openml
 
     tdir = Path(cache) / f"task_{task_id}"
     manifest = Path(cache) / "manifest.json"
     tjson = _fetch(f"{OPENML_API}/task/{task_id}", tdir / "task.json")
+    did, target, splits_url = _task_source(tjson)
     record_or_check_sha(manifest, f"task_{task_id}/task.json", tjson)
-    task = json.loads(tjson.read_text(encoding="utf-8"))["task"]
-    inputs = {i["name"]: i for i in task["input"]}
-    did = int(inputs["source_data"]["data_set"]["data_set_id"])
-    target = inputs["source_data"]["data_set"]["target_feature"]
-    splits_url = inputs["estimation_procedure"]["estimation_procedure"]["data_splits_url"]
     sfile = _fetch(splits_url, tdir / "splits.arff")
+    data_home = Path(cache) / "sklearn"
+    bunch = fetch_openml(data_id=did, as_frame=True, data_home=str(data_home), parser="pandas")
+    X = bunch.frame
+    y = X.pop(target)
+    if y.isna().any():
+        raise ValueError(
+            f"task {task_id}: {int(y.isna().sum())} of {len(y)} rows have no label (table in {data_home})"
+        )
+    y = y.astype(str)
+    try:
+        folds = parse_split_arff(sfile.read_text(encoding="utf-8"), n_folds=max(n_folds, 10))
+        check_folds(folds, len(y))
+    except ValueError as e:
+        raise _damaged(sfile, e) from e
     record_or_check_sha(manifest, f"task_{task_id}/splits.arff", sfile)
-    bunch = fetch_openml(
-        data_id=did, as_frame=True, data_home=str(Path(cache) / "sklearn"), parser="pandas"
-    )
-    frame = bunch.frame
-    y = frame.pop(target).astype(str)
-    X = frame
     pq = tdir / "data.parquet"
     if not pq.exists():
-        X.assign(**{TARGET: y}).to_parquet(pq, index=False)
+        with _finished_or_absent(pq) as part:
+            X.assign(**{TARGET: y}).to_parquet(part, index=False)
     record_or_check_sha(manifest, f"task_{task_id}/data.parquet", pq)
-    folds = parse_split_arff(sfile.read_text(encoding="utf-8"), n_folds=max(n_folds, 10))[:n_folds]
     return Dataset(
         name or bunch.details.get("name", f"task{task_id}"),
         task_id,
         X,
         y,
         sorted(y.unique()),
-        folds,
+        folds[:n_folds],
         "openml",
     )
 
