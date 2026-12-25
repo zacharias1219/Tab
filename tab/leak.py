@@ -8,6 +8,7 @@ strong features; flags are for review, not automatic removal.
 from __future__ import annotations
 
 import hashlib
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -15,7 +16,14 @@ import numpy as np
 import pandas as pd
 from sklearn.tree import DecisionTreeClassifier
 
-from tab.preprocess import _cat_values, column_kind, normalize_frame
+from tab.preprocess import (
+    _cat_values,
+    _level_name,
+    _numeric_values,
+    column_kind,
+    datetime_values,
+    normalize_frame,
+)
 
 DEFAULT_THRESHOLD = 0.9  # single-column skill; provisional until set on the development pool
 RUNS_Z_THRESHOLD = 6.0
@@ -23,6 +31,7 @@ COPY_SKILL = 0.98
 N_BINS = 20
 N_FOLDS = 5
 SMOOTH = 0.5
+FLOAT_LIMIT = 1e37  # trees compute in float32; larger values, infinities included, are clipped
 
 
 @dataclass
@@ -71,17 +80,9 @@ def _column_values(s: pd.Series) -> tuple[np.ndarray, bool]:
             inv = remap[inv]
         return inv.astype(np.int64), True
     if kind == "datetime":
-        arr = (
-            s.astype("int64")
-            .astype(float)
-            .where(~s.isna())
-            .to_numpy(dtype=np.float64, na_value=np.nan)
-        )
+        arr = datetime_values(s)
     else:
-        v = pd.to_numeric(
-            s.astype("Float64") if pd.api.types.is_bool_dtype(s) else s, errors="coerce"
-        )
-        arr = v.to_numpy(dtype=np.float64, na_value=np.nan)
+        arr = np.clip(_numeric_values(s, kind), -FLOAT_LIMIT, FLOAT_LIMIT)
     nan = np.isnan(arr)
     finite = arr[~nan]
     if finite.size == 0:
@@ -177,13 +178,20 @@ def _runs_z(y: np.ndarray, k: int) -> float:
     return (obs - exp) / sd
 
 
+def _cell_names(s: pd.Series) -> np.ndarray:
+    """Cells as text that does not depend on the column type: 1, 1.0 and "1" are the same value."""
+    if column_kind(s) == "numeric":
+        s = pd.Series(_numeric_values(s, "numeric"), dtype=object)
+        return np.array(["__missing__" if x != x else _level_name(x) for x in s], dtype=object)
+    if column_kind(s) == "datetime":
+        return _cell_names(pd.Series(datetime_values(s)))
+    return _cat_values(s)
+
+
 def _row_hashes(X: pd.DataFrame) -> np.ndarray:
-    Xn = X.astype(object).where(pd.notna(X), "__nan__")
+    cols = [_cell_names(X[c]) for c in X.columns]
     return np.array(
-        [
-            hashlib.sha256("\x1f".join(map(str, r)).encode()).hexdigest()
-            for r in Xn.itertuples(index=False, name=None)
-        ]
+        [hashlib.sha256("\x1f".join(r).encode()).hexdigest() for r in zip(*cols, strict=True)]
     )
 
 
@@ -244,6 +252,17 @@ def _scan_column(
     }
 
 
+def _not_scanned(column: str, why: str) -> dict[str, Any]:
+    return {
+        "column": str(column),
+        "type": "not_scanned",
+        "score": 0.0,
+        "purity": 0.0,
+        "flagged": False,
+        "error": why,
+    }
+
+
 def detect_leaks(
     X: pd.DataFrame,
     y,
@@ -252,7 +271,10 @@ def detect_leaks(
     null_columns: int = 5,
     seed: int = 0,
     max_rows: int | None = None,
+    deadline: float | None = None,
 ) -> LeakReport:
+    """`deadline` (a `time.perf_counter()` value) ends the column scan early. Columns that were not
+    scanned, for that or any other reason, are listed with type `not_scanned`."""
     X = normalize_frame(X)
     y = pd.Series(np.asarray(y))
     if max_rows is not None and len(X) > max_rows:
@@ -266,7 +288,13 @@ def detect_leaks(
     folds = _fold_ids(n, seed)
     rep = LeakReport(threshold=threshold)
     for c in X.columns:
-        rep.flags.append(_scan_column(X[c], yc, k, folds, threshold))
+        if deadline is not None and time.perf_counter() > deadline:
+            rep.flags.append(_not_scanned(c, "out of time"))
+            continue
+        try:
+            rep.flags.append(_scan_column(X[c], yc, k, folds, threshold))
+        except Exception as e:  # one odd column must not hide a leak in another
+            rep.flags.append(_not_scanned(c, f"{type(e).__name__}: {e}"))
 
     # T3: row order. Position as a feature, and adjacent-label runs.
     pos = pd.Series(np.arange(n, dtype=float), name="__row_position__")

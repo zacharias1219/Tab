@@ -8,19 +8,18 @@ MAX_ROWS = 50_000
 MAX_COLS = 200
 MAX_CLASSES = 10
 
-# Provisional until bench/tune_dev.py sets them on the development pool (PREREG section 5).
-PROVISIONAL = True
-
 
 @dataclass(frozen=True)
 class ControllerConfig:
     """Plateau stopping: stop when the best inner log loss improved by less than `delta`
-    (relative) over the last `window` trials. The ceiling always wins."""
+    (relative) over the last `window` trials. The ceiling always wins.
+
+    These defaults are provisional; `bench/tune_dev.py` picks the benchmark values on the development
+    pool (PREREG section 5)."""
 
     window: int = 8
     delta: float = 0.001
     enabled: bool = True
-    min_trials: int = 1
 
     def __post_init__(self) -> None:
         if self.window < 1:

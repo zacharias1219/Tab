@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Callable
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
-OTHER = "__other__"
 MISSING = "__missing__"
 
 
@@ -51,21 +51,47 @@ def column_kind(s: pd.Series) -> str:
     return "categorical"
 
 
+def datetime_values(s: pd.Series, unit: str = "us") -> np.ndarray:
+    """Ticks since 1970 in one fixed unit, whatever resolution the column is stored in; NaT is NaN."""
+    v = s.dt.as_unit(unit).astype("int64").to_numpy().astype(np.float64)
+    v[s.isna().to_numpy()] = np.nan
+    return v
+
+
 def _numeric_values(s: pd.Series, kind: str) -> np.ndarray:
     if kind == "datetime":
-        v = s.astype("int64").to_numpy().astype(np.float64)
-        v[s.isna().to_numpy()] = np.nan
-        return v
+        return datetime_values(s)
     return pd.to_numeric(
         s.astype("Float64") if pd.api.types.is_bool_dtype(s) else s, errors="coerce"
     ).to_numpy(dtype=np.float64, na_value=np.nan)
 
 
+def _level_name(x: Any) -> str:
+    """3 and 3.0 are the same category: files often turn integer codes into floats."""
+    return str(int(x)) if isinstance(x, float) and x.is_integer() else str(x)
+
+
+def _cat_levels(s: pd.Series) -> tuple[np.ndarray, np.ndarray]:
+    """(codes, names): each row's position in the list of level names; missing cells get MISSING."""
+    if isinstance(s.dtype, pd.CategoricalDtype):
+        codes, raw = s.cat.codes.to_numpy().astype(np.int64), list(s.cat.categories)
+    elif pd.api.types.infer_dtype(s, skipna=True) == "string":
+        fact, uniq = pd.factorize(s)
+        codes, raw = fact.astype(np.int64), list(uniq)
+    else:  # mixed objects: name every cell, since e.g. 1 and True share a hash
+        isna = s.isna().to_numpy()
+        cells = zip(s.astype(object).to_numpy(), isna, strict=True)
+        names = np.array([MISSING if m else _level_name(x) for x, m in cells], dtype=object)
+        uniq_names, inverse = np.unique(names, return_inverse=True)
+        return inverse.astype(np.int64), uniq_names
+    names = np.array([*(_level_name(x) for x in raw), MISSING], dtype=object)
+    codes[codes < 0] = names.size - 1
+    return codes, names
+
+
 def _cat_values(s: pd.Series) -> np.ndarray:
-    isna = s.isna().to_numpy()
-    v = s.astype(object).to_numpy()
-    out = np.array([MISSING if m else str(x) for x, m in zip(v, isna, strict=True)], dtype=object)
-    return out
+    codes, names = _cat_levels(s)
+    return names[codes]
 
 
 class Preprocessor:
@@ -98,6 +124,9 @@ class Preprocessor:
                     continue  # all missing: dropped
                 lo, hi = np.quantile(finite, [0.001, 0.999])
                 clipped = np.clip(finite, lo, hi)
+                if np.ptp(clipped) == 0 and np.ptp(finite) > 0:  # a rare flag, not a constant
+                    lo, hi = finite.min(), finite.max()
+                    clipped = finite
                 has_missing = bool(np.isnan(v).any())
                 if np.ptp(clipped) == 0 and not has_missing:
                     continue  # constant: dropped
@@ -122,20 +151,13 @@ class Preprocessor:
                 cat[c] = {"levels": levels, "index": {lv: i for i, lv in enumerate(levels)}}
         self.columns_ = list(X.columns)
         self.stats_ = {"numeric": num, "categorical": cat}
-        self.n_features_out_ = self._width()
         return self
 
-    def _width(self) -> int:
-        w = 0
-        for st in self.stats_["numeric"].values():
-            w += 1 + int(st["indicator"])
-        for st in self.stats_["categorical"].values():
-            w += (len(st["levels"]) + 2) if self.mode == "onehot" else 1
-        return max(w, 1)
-
     # -- transform ---------------------------------------------------------------------------
-    def transform(self, X: pd.DataFrame) -> np.ndarray:
+    def transform(self, X: pd.DataFrame, warn: bool = False) -> np.ndarray:
+        """`warn` announces columns whose values became unusable since `fit` (predict time only)."""
         X = normalize_frame(X)
+        dtype = np.float32 if self.mode == "onehot" else np.float64  # one-hot tables are wide
         missing = [c for c in self.columns_ if c not in X.columns]
         if missing:
             raise ValueError(f"columns missing at predict time: {missing[:5]}")
@@ -144,31 +166,36 @@ class Preprocessor:
         for c, st in self.stats_["numeric"].items():
             v = _numeric_values(X[c], st["kind"])
             miss = np.isnan(v)
+            if warn and (miss & X[c].notna().to_numpy()).mean() > 0.5:
+                _warn(c, "is not numeric any more; its values are treated as missing")
             v = np.where(np.isnan(v), st["median"], v)
             v = np.clip(v, st["lo"], st["hi"])
             if self.mode == "onehot":
                 v = (v - st["mean"]) / st["std"]
-            blocks.append(v[:, None])
+            blocks.append(v.astype(dtype)[:, None])
             if st["indicator"]:
-                blocks.append(miss.astype(np.float64)[:, None])
+                blocks.append(miss.astype(dtype)[:, None])
         for c, st in self.stats_["categorical"].items():
-            v = _cat_values(X[c])
+            raw, names = _cat_levels(X[c])
             idx = st["index"]
             k = len(st["levels"])
-            codes = np.array([idx.get(x, k if x != MISSING else k + 1) for x in v], dtype=np.int64)
+            table = [idx.get(x, k if x != MISSING else k + 1) for x in names]
+            codes = np.array(table, dtype=np.int64)[raw]
+            if warn and k < self.max_levels and (codes == k).mean() > 0.5:
+                _warn(c, "holds mostly categories never seen in training")
             if self.mode == "onehot":
-                oh = np.zeros((n, k + 2), dtype=np.float64)
+                oh = np.zeros((n, k + 2), dtype=dtype)
                 oh[np.arange(n), codes] = 1.0
                 blocks.append(oh)
             else:
-                blocks.append(codes.astype(np.float64)[:, None])
+                blocks.append(codes.astype(dtype)[:, None])
         if not blocks:
-            return np.zeros((n, 1), dtype=np.float64)
-        out = np.hstack(blocks)
-        return np.ascontiguousarray(out, dtype=np.float64)
+            return np.zeros((n, 1), dtype=dtype)
+        return np.ascontiguousarray(np.hstack(blocks), dtype=dtype)
 
-    def fit_transform(self, X: pd.DataFrame) -> np.ndarray:
-        return self.fit(X).transform(X)
+
+def _warn(column: str, problem: str) -> None:
+    warnings.warn(f"column {column!r} {problem}", UserWarning, stacklevel=4)
 
 
 def _stats_equal(a: Any, b: Any) -> bool:

@@ -42,6 +42,9 @@ def meta_features(probas: Sequence[np.ndarray]) -> np.ndarray:
     return np.hstack([np.log(np.clip(p, 1e-6, 1.0)) for p in probas])
 
 
+MAX_FIT_ROWS = 10_000  # plenty for at most 4 x 10 inputs, and it bounds the cost on large tables
+
+
 class Stacker:
     """Multinomial logistic regression on log OOF probabilities of the base models."""
 
@@ -51,8 +54,13 @@ class Stacker:
 
     def fit(self, probas: Sequence[np.ndarray], y: np.ndarray, k: int) -> Stacker:
         self.k = k
+        y = np.asarray(y)
+        if y.size > MAX_FIT_ROWS:
+            rows = np.random.RandomState(self.seed).choice(y.size, MAX_FIT_ROWS, replace=False)
+            if np.unique(y[rows]).size == np.unique(y).size:  # never lose a rare class
+                probas, y = [p[rows] for p in probas], y[rows]
         Z = meta_features(probas)
-        self.model_ = LogisticRegression(C=self.C, max_iter=1000, random_state=self.seed)
+        self.model_ = LogisticRegression(C=self.C, max_iter=300, tol=1e-3, random_state=self.seed)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", ConvergenceWarning)
             self.model_.fit(Z, y)

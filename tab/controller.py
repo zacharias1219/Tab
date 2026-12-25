@@ -22,7 +22,7 @@ def best_so_far(losses: Sequence[float]) -> list[float]:
 def should_stop(losses: Sequence[float], cfg: ControllerConfig) -> str | None:
     """Return 'plateau' if the relative improvement of the best loss over the last
     `cfg.window` trials is below `cfg.delta`, else None. `losses` is the raw per-trial history."""
-    if not cfg.enabled or len(losses) <= cfg.window or len(losses) < cfg.min_trials:
+    if not cfg.enabled or len(losses) <= cfg.window:
         return None
     best = best_so_far(losses)
     before, now = best[-cfg.window - 1], best[-1]
