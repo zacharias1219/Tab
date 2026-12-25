@@ -14,7 +14,6 @@ CLIP = 1e-15
 ECE_BINS = 15
 
 FloatArr = NDArray[np.float64]
-IntArr = NDArray[np.int64]
 
 
 def align_proba(

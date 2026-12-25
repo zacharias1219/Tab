@@ -1,6 +1,7 @@
 # Tab
 
 A small AutoML system for tabular classification whose product is **honest measurement**, not leaderboard rank.
+The latest page is at <https://zacharias1219.github.io/Tab/>.
 Every number on the results page traces to a check and to files a stranger can regenerate.
 
 - `tab/`: the library. In-fold preprocessing, a boring model zoo (logistic, random forest, histogram gradient boosting, small MLP), random search over 3 inner folds, a plateau budget controller, out-of-fold stacking, temperature calibration with ECE, permutation importance, a leak detector and forward-chaining time splits.
@@ -42,6 +43,7 @@ Tab(ceiling_s=60, time_col="date").fit(X_train, y_train)            # forward-ch
 ```
 
 Exactly one of `ceiling_s` or `max_trials` must be set. Inputs beyond 50,000 rows, 200 columns or 10 classes raise `ValueError`.
+The ceiling is hard: a model that is still training at its deadline is cut short and used as it is.
 
 ## Commands
 
@@ -57,7 +59,8 @@ Every Makefile target is a thin wrapper around a `python -m` command, so everyth
 | Freeze the dataset list (once) | `uv run python -m bench.cli freeze` |
 | Tune on the development pool (once) | `uv run python -m bench.tune_dev --cpus 8` |
 | Full benchmark and studies | `uv run python -m bench.cli repro-full --cpus 8` |
-| Recompute every score from `runs/` | `uv run python -m bench.cli verify --results results/full/results.json` |
+| Set one run aside, with a published reason | `uv run python -m bench.cli redo --system S --dataset D --fold F --reason "..."` |
+| Check a result against the runs on disk | `uv run python -m bench.cli verify --results results/full/results.json` |
 | Build the page | `uv run python -m report.build --results results/full/results.json` |
 | Pre-registration and freeze checks | `uv run python ci/prereg_order.py` · `uv run python ci/dataset_hash.py` |
 
@@ -75,7 +78,7 @@ See `docs/RUNBOOK.md`. In short:
 A system process gets `--split-dir --budget-s --seed --cpus --out`. The split dir holds `train.parquet` (features plus `__y`) and `test_X.parquet` only.
 The system writes `proba.npy` (float64, rows sum to 1, columns in `meta.classes` order) and `meta.json`, which the schema validates.
 `meta.json` cannot carry a score, because unknown fields are rejected. The runner records actual seconds from spawn to exit and peak RSS over the process tree.
-It kills the run at 1.5 × the ceiling, and evalkit scores the saved probabilities against labels the system never saw.
+It kills the run at 1.5 × the ceiling (the floor baselines run to completion), and evalkit scores the saved probabilities against labels the system never saw.
 
 ## License
 
